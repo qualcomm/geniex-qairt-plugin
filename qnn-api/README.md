@@ -9,10 +9,10 @@ portion of this project.
 - **SDK:** Qualcomm AI Runtime SDK (QAIRT), also referred to as the
   Qualcomm AI Engine Direct SDK.
 - **Download:** https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk
-- **Version at extraction:** v2.51.0.260929181845, per
+- **Version at extraction:** v2.52.0.261104115025, per
   `include/QnnSdkBuildId.h` — the authoritative record, since it ships with the
-  headers. These headers declare QNN C API 2.40.0 (`include/QnnCommon.h`). The
-  bundled runtime libraries are also from QAIRT v2.51.0.260929 (tracked in
+  headers. These headers declare QNN C API 2.41.0 (`include/QnnCommon.h`). The
+  bundled runtime libraries are also from QAIRT v2.52.0.261104 (tracked in
   [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) §2).
 
   The runtime negotiation floor is deliberately independent of the header
