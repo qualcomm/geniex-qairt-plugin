@@ -162,7 +162,22 @@ class QnnApi {
   QnnBackend_Config_t** m_backendConfigs{nullptr};
 
   QnnHtpDevice_PerfInfrastructure_t* m_perfInfra{nullptr};
-  uint32_t m_powerConfigId = 1;
+  // One power-config context per device core; the DCVS vote is applied to each.
+  std::vector<uint32_t> m_powerConfigIds;
+
+  uint32_t m_requestedHtpCores{0};  // cores to create the device with; <= 1 = default
+  uint32_t m_binaryHtpCores{0};     // num_nsps from the context binaries; 0 = not found
+  uint32_t m_deviceNumCores{1};     // cores the device was created with
+  // Config for deviceCreate; m_selectedHwDevice points into the backend-owned
+  // m_queriedPlatformInfo, so both live until freeDevice().
+  const QnnDevice_PlatformInfo_t* m_queriedPlatformInfo{nullptr};
+  QnnDevice_HardwareDeviceInfo_t m_selectedHwDevice{};
+  QnnDevice_PlatformInfo_t m_selectedPlatformInfo{};
+  QnnDevice_Config_t m_platformInfoConfig{};
+
+  bool selectHtpPlatformInfo(uint32_t numCores);
+  void releasePlatformInfo();
+  void resolveHtpCoresFromBinaries(const std::vector<std::string>& binaryPaths);
 
   // Useful Structure for IO Esimtation
   IOTensor* m_ioBufferMgr{nullptr};
@@ -410,10 +425,16 @@ class QnnApi {
   // this target (e.g. x86 simulators), i.e. "unknown".
   uint32_t getHtpDeviceNumCores();
 
-  // Applies QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES to every loaded graph. Call
-  // after initializeHtp() and before the first graphExecute(); false when any
-  // graph rejects the config (e.g. driver without multicore support).
-  bool setHtpNumCores(uint32_t numCores);
+  // HTP cores to create the device with when the context binaries do not record
+  // num_nsps. Call before initializeHtp(); <= 1 keeps the single-core default.
+  void setRequestedHtpCores(uint32_t numCores) { m_requestedHtpCores = numCores; }
+
+  // Valid after initializeHtp(): the core count the device was sized for (the
+  // binaries' num_nsps when recorded), that num_nsps (0 = not recorded), and the
+  // cores the device was actually created with.
+  uint32_t requestedHtpCores() const { return m_requestedHtpCores; }
+  uint32_t binaryHtpCores() const { return m_binaryHtpCores; }
+  uint32_t deviceNumCores() const { return m_deviceNumCores; }
 
   QNN_INTERFACE_VER_TYPE* getQnnInterfaceVer() { return &m_qnnInterface; };
   qnn_wrapper_api::GraphInfo_t**& getGraphsInfo() { return m_graphsInfo; };

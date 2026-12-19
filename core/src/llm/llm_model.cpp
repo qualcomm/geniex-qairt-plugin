@@ -16,6 +16,7 @@
 #include <regex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 
@@ -30,6 +31,63 @@
 namespace geniex {
 
 namespace {
+// Arguments of get_attention_mask().
+struct MaskShape {
+    size_t n_past, curr_len, seq_len, kv_len, row_len, new_base;
+};
+
+// Fills the mask with its two values (0 = attend, -1e9 = masked), each encoded once
+// through Graph::write, the conversion the float path applies per element.
+template <typename E>
+void fillCausalMask(Graph& g, const std::string& name, const MaskShape& m) {
+    const auto encode = [&](float v) {
+        g.write(name, &v, 1);
+        E e;
+        std::memcpy(&e, g.inputPtr(name), sizeof(E));
+        return e;
+    };
+    const E masked = encode(-1e9f);
+    const E attend = encode(0.f);
+
+    E* dst = static_cast<E*>(g.inputPtr(name));
+    std::fill(dst, dst + m.seq_len * m.row_len, masked);
+    const size_t visible_past = std::min(m.n_past, m.kv_len);
+    for (size_t row = 0; row < m.curr_len; ++row) {
+        E* row_ptr = dst + row * m.row_len;
+        std::fill(row_ptr, row_ptr + visible_past, attend);
+        std::fill(row_ptr + m.new_base, row_ptr + m.new_base + row + 1, attend);
+    }
+}
+
+// get_attention_mask() written straight into `name` in its native encoding, skipping the
+// float mask and per-element quantisation. False (nothing written) for an unhandled
+// layout, so the caller falls back to the float path.
+bool writeCausalMask(Graph& g, const std::string& name, MaskShape m) {
+    if (m.row_len == 0) m.row_len = m.kv_len + m.seq_len;
+    if (m.new_base == kNewBaseAfterCache) m.new_base = m.kv_len;
+
+    const TensorSpec& spec     = g.inputSpec(name);
+    size_t            capacity = 1;
+    for (const auto d : spec.shape) capacity *= d;
+    if (spec.data_format != QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER || m.seq_len * m.row_len > capacity) return false;
+    if (m.curr_len > 0 && m.new_base + m.curr_len > m.row_len) return false;
+
+    switch (spec.dtype) {
+        case QNN_DATATYPE_UFIXED_POINT_16:
+        case QNN_DATATYPE_FLOAT_16:
+            fillCausalMask<uint16_t>(g, name, m);
+            return true;
+        case QNN_DATATYPE_UFIXED_POINT_8:
+            fillCausalMask<uint8_t>(g, name, m);
+            return true;
+        case QNN_DATATYPE_FLOAT_32:
+            fillCausalMask<float>(g, name, m);
+            return true;
+        default:
+            return false;
+    }
+}
+
 // True for integer QNN dtypes. A shard's token-id input (`input_ids`) is
 // integer; the inter-shard hidden state is always a float/quantized-float
 // tensor, so dtype separates the two regardless of tensor name.
@@ -685,13 +743,13 @@ void LLMModel::runShard(size_t shard, size_t phase, size_t cl_idx, const LLMRunC
     }
 
     if (g.hasInput(spec_.attention_mask_name)) {
-        auto mask = get_attention_mask(ctx.n_past,
-            ctx.curr_len,
-            seq_len,
-            kv_len,
-            kvMaskWidth(phase, cl_idx),
-            kvNewBase(phase, cl_idx, ctx.n_past));
-        g.write(spec_.attention_mask_name, mask.data(), mask.size());
+        const size_t row_len  = kvMaskWidth(phase, cl_idx);
+        const size_t new_base = kvNewBase(phase, cl_idx, ctx.n_past);
+        if (!writeCausalMask(
+                g, spec_.attention_mask_name, {ctx.n_past, ctx.curr_len, seq_len, kv_len, row_len, new_base})) {
+            auto mask = get_attention_mask(ctx.n_past, ctx.curr_len, seq_len, kv_len, row_len, new_base);
+            g.write(spec_.attention_mask_name, mask.data(), mask.size());
+        }
     }
 
     // Recurrent layers: 1 for the real tokens of this chunk, 0 for the padded tail, so padding cannot
@@ -827,6 +885,59 @@ int LLMModel::kvRebaseFor(const std::string& kv_in_name) const {
 // Propagates freshly-computed KV outputs back into the KV input buffers so each execution sees the full context
 // history.
 void LLMModel::updateKV(size_t s, size_t phase, size_t dst_off, size_t n_tok) {
+    updateKVPart(s, phase, dst_off, n_tok, /*part=*/0, /*n_parts=*/1);
+}
+
+void LLMModel::enqueueKVUpdate(
+    size_t s, size_t phase, size_t dst_off, size_t n_tok, std::shared_ptr<std::atomic<size_t>> pending) {
+    // A pool with zero workers (clock keeper only) would never run a queued job.
+    const size_t parts = decode_pool_ ? decode_pool_->size() : 0;
+    if (parts == 0) {
+        updateKV(s, phase, dst_off, n_tok);
+        advanceRecurrentState(s, phase);
+        return;
+    }
+    // Memory-bound strided copies: split across the workers.
+    if (pending) pending->fetch_add(parts, std::memory_order_relaxed);
+    for (size_t part = 0; part < parts; ++part) {
+        decode_pool_->enqueue([this, s, phase, dst_off, n_tok, part, parts, pending] {
+            // Count the job done even if it throws (the pool rethrows at wait()).
+            struct Done {
+                std::atomic<size_t>* p;
+                ~Done() {
+                    if (p) p->fetch_sub(1, std::memory_order_release);
+                }
+            } done{pending.get()};
+            updateKVPart(s, phase, dst_off, n_tok, part, parts);
+            if (part == 0) advanceRecurrentState(s, phase);
+        });
+    }
+}
+
+void LLMModel::parallelFor(size_t n, const std::function<void(size_t)>& fn) {
+    const size_t workers = decode_pool_ ? decode_pool_->size() : 0;
+    if (workers == 0 || n < 2) {
+        for (size_t i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    const size_t parts = std::min(n, workers + 1);
+    for (size_t part = 1; part < parts; ++part) {
+        decode_pool_->enqueue([&fn, n, part, parts] {
+            for (size_t i = part; i < n; i += parts) fn(i);
+        });
+    }
+    // The caller takes part 0, and waits even if it throws: the jobs reference `fn`.
+    std::exception_ptr caller_error;
+    try {
+        for (size_t i = 0; i < n; i += parts) fn(i);
+    } catch (...) {
+        caller_error = std::current_exception();
+    }
+    decode_pool_->wait();
+    if (caller_error) std::rethrow_exception(caller_error);
+}
+
+void LLMModel::updateKVPart(size_t s, size_t phase, size_t dst_off, size_t n_tok, size_t part, size_t n_parts) {
     Graph& g = graph(graphIndex(phase, s, active_cl_idx_));
     // Advance EVERY KV block this shard owns, not just the primary one. A
     // sliding-window model (Gemma3/4) carries a second `swa_*` cache whose
@@ -850,29 +961,29 @@ void LLMModel::updateKV(size_t s, size_t phase, size_t dst_off, size_t n_tok) {
             // Window overflow: drop the oldest (occupancy + n_tok - kv_capacity)
             // tokens so the newest n_tok land at the tail.
             const size_t shift = occupancy + n_tok - kv_capacity;
-            for (const auto& p : pairs) {
-                shiftKVLeft(g, p.key_in, shift, /*is_key=*/true);
-                shiftKVLeft(g, p.value_in, shift, /*is_key=*/false);
+            for (size_t i = part; i < pairs.size(); i += n_parts) {
+                shiftKVLeft(g, pairs[i].key_in, shift, /*is_key=*/true);
+                shiftKVLeft(g, pairs[i].value_in, shift, /*is_key=*/false);
             }
             off = kv_capacity - n_tok;
         }
-        for (const auto& p : pairs) {
+        for (size_t i = part; i < pairs.size(); i += n_parts) {
+            const auto& p = pairs[i];
             copyKV(g, p.key_out, true, g, p.key_in, 0, off, n_tok, true);
             copyKV(g, p.value_out, true, g, p.value_in, 0, off, n_tok, false);
         }
     }
 }
 
-// Adjusts KV cache stride in-place when switching context-length variants.
-// All CL/phase variants share the same physical buffer, so no reallocation is needed.
-// Expanding iterates rows backward to avoid overwriting unread data; contracting goes forward.
-void LLMModel::reshapeKV(size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid) {
-    if (old_kv_len == new_kv_len) return;
+std::vector<std::function<void()>> LLMModel::restrideJobs(
+    size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid) {
+    std::vector<std::function<void()>> jobs;
+    if (old_kv_len == new_kv_len) return jobs;
 
     // Cap copy length: never read past old_kv_len or write past new_kv_len.
     const size_t copy_len = std::min(n_valid, std::min(old_kv_len, new_kv_len));
 
-    Graph& g = graph(graphIndex(0, shard, active_cl_idx_));
+    Graph* g = &graph(graphIndex(0, shard, active_cl_idx_));
 
     // Restride only the global CL-scaled KV cache; fixed-window (swa) caches
     // keep a constant kv_len across context-length variants and must not grow.
@@ -887,30 +998,53 @@ void LLMModel::reshapeKV(size_t shard, size_t old_kv_len, size_t new_kv_len, siz
         // kv::restride handles both layouts; for a tiled cache it is still pure
         // memmove (see its comment), so the prefill<->decode stride switch costs
         // the same as it does for a flat cache.
-        auto restrideOne = [&](const std::string& name, bool is_key) {
-            const TensorSpec& spec = g.inputSpec(name);
+        auto restrideOne = [g, old_kv_len, new_kv_len, copy_len](const std::string* name, bool is_key) {
+            const TensorSpec& spec = g->inputSpec(*name);
             const auto        geo  = kv::geometryOf(spec, is_key);
             kv::restride(geo,
-                static_cast<uint8_t*>(g.inputPtr(name)),
+                static_cast<uint8_t*>(g->inputPtr(*name)),
                 old_kv_len,
                 new_kv_len,
                 copy_len,
                 kv::zeroPatternFor(geo.format, spec.dtype));
         };
         for (const auto& p : pairs) {
-            restrideOne(p.key_in, /*is_key=*/true);
-            restrideOne(p.value_in, /*is_key=*/false);
+            jobs.emplace_back([restrideOne, name = &p.key_in] { restrideOne(name, /*is_key=*/true); });
+            jobs.emplace_back([restrideOne, name = &p.value_in] { restrideOne(name, /*is_key=*/false); });
         }
     }
+    return jobs;
+}
+
+// Adjusts KV cache stride in-place when switching context-length variants.
+// All CL/phase variants share the same physical buffer, so no reallocation is needed.
+// Expanding iterates rows backward to avoid overwriting unread data; contracting goes forward.
+void LLMModel::reshapeKV(size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid) {
+    const auto jobs = restrideJobs(shard, old_kv_len, new_kv_len, n_valid);
+    parallelFor(jobs.size(), [&jobs](size_t i) { jobs[i](); });
+}
+
+void LLMModel::reshapeKVAsync(size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid) {
+    auto jobs = restrideJobs(shard, old_kv_len, new_kv_len, n_valid);
+    if (!decode_pool_ || decode_pool_->size() == 0) {
+        for (auto& j : jobs) j();
+        return;
+    }
+    for (auto& j : jobs) decode_pool_->enqueue(std::move(j));
+}
+
+size_t LLMModel::clForCapacity(size_t required, size_t capacity_phase) const {
+    size_t new_cl = active_cl_idx_;
+    while (new_cl + 1 < num_cl_ && kvLen(capacity_phase, new_cl) < required) {
+        ++new_cl;
+    }
+    return new_cl;
 }
 
 bool LLMModel::promoteCL(size_t required, size_t capacity_phase, size_t stride_phase) {
     if (num_cl_ <= 1) return false;
 
-    size_t new_cl = active_cl_idx_;
-    while (new_cl + 1 < num_cl_ && kvLen(capacity_phase, new_cl) < required) {
-        ++new_cl;
-    }
+    const size_t new_cl = clForCapacity(required, capacity_phase);
     if (new_cl == active_cl_idx_) return false;
 
     GENIEX_LOG_DEBUG("Upgrading CL from {} to {}", active_cl_idx_, new_cl);
@@ -1165,6 +1299,14 @@ void LLMModel::prefillLoop(const std::vector<int32_t>& tokens, const PrefillHook
     size_t       tokens_processed = 0;
     const size_t total_tokens     = tokens.size();
 
+    // Outstanding KV write-back jobs per shard: a shard waits only for its own previous
+    // write-back, so it overlaps with the other shards' executes.
+    std::vector<std::shared_ptr<std::atomic<size_t>>> kv_pending(shard_count_);
+    for (auto& p : kv_pending) p = std::make_shared<std::atomic<size_t>>(0);
+    const auto waitShardKV = [&kv_pending](size_t s) {
+        while (kv_pending[s]->load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    };
+
     while (tokens_processed < total_tokens) {
         const size_t remaining      = total_tokens - tokens_processed;
         const size_t chunk_size     = std::min(remaining, spec_.seq_len_prefill);
@@ -1172,6 +1314,8 @@ void LLMModel::prefillLoop(const std::vector<int32_t>& tokens, const PrefillHook
         if (last_chunk_size_out) *last_chunk_size_out = chunk_size;
 
         // Ensure the prefill KV buffer (CL - seq_len_prefill) can hold n_past + chunk_size after this chunk.
+        // A promotion restrides every KV buffer, so the previous chunk's write-back must land first.
+        if (clForCapacity(n_past_ + chunk_size, /*capacity_phase=*/0) != active_cl_idx_) drainDecodePool();
         promoteCL(/*required=*/n_past_ + chunk_size, /*capacity_phase=*/0, /*stride_phase=*/0);
 
         const std::vector<int32_t> chunk(tokens.begin() + static_cast<std::ptrdiff_t>(tokens_processed),
@@ -1202,9 +1346,10 @@ void LLMModel::prefillLoop(const std::vector<int32_t>& tokens, const PrefillHook
                 GENIEX_LOG_DEBUG("skipping LM-head-only shard {} on non-final prefill chunk", s);
                 continue;
             }
+            waitShardKV(s);
             runShard(s, /*phase=*/0, active_cl_idx_, ctx, extra_inputs);
-            updateKV(s, /*phase=*/0, n_past_, chunk_size);
-            advanceRecurrentState(s, /*phase=*/0);
+            // Overlaps with shard s+1's execute; waitShardKV(s) next chunk orders it.
+            enqueueKVUpdate(s, /*phase=*/0, n_past_, chunk_size, kv_pending[s]);
             if (s + 1 < shard_count_) {
                 if (!run_lm_head && spec_.shards[s + 1].lm_head_only) {
                     continue;
@@ -1219,6 +1364,8 @@ void LLMModel::prefillLoop(const std::vector<int32_t>& tokens, const PrefillHook
         n_past_ += chunk_size;
         tokens_processed += chunk_size;
     }
+    // Callers read the KV cache next (decode restride, KV save, eviction).
+    drainDecodePool();
 }
 
 bool LLMModel::isEndOfGeneration(int32_t token, const GenerationConfig& gen_cfg) const {
@@ -1240,6 +1387,10 @@ std::vector<int32_t> LLMModel::generate(const std::vector<int32_t>& prompt_token
     // that case `sampler_` stays null and sampleNextToken() takes the greedy
     // argmax fast path.
     prepareSampler(gen_cfg, prompt_tokens);
+
+    // A polling pool spins only during generate(): it keeps the CPU out of idle between
+    // HTP executes, which shortens their completion latency.
+    const ScopedPoll poll_window(decode_pool_.get());
 
     // Reject prompts that cannot fit in the largest available context length, unless sliding_window
     // is opted in, in which case evict the oldest tokens above n_keep to make room first.
@@ -1284,11 +1435,10 @@ std::vector<int32_t> LLMModel::generate(const std::vector<int32_t>& prompt_token
 
     prefillChunks(prompt_tokens, &last_chunk_size);
 
-    // Switch KV stride from prefill to decode before entering the decode loop.
-    {
-        for (size_t s = 0; s < shard_count_; ++s)
-            reshapeKV(s, kvLen(/*phase=*/0, active_cl_idx_), kvLen(/*phase=*/1, active_cl_idx_), n_past_);
-    }
+    // Switch KV stride from prefill to decode. Runs on the pool while the first token is
+    // sampled; the wait at the top of the first decode step completes it.
+    for (size_t s = 0; s < shard_count_; ++s)
+        reshapeKVAsync(s, kvLen(/*phase=*/0, active_cl_idx_), kvLen(/*phase=*/1, active_cl_idx_), n_past_);
 
     // Prefill output is [seq_len, vocab_size]; the last valid token is at last_chunk_size - 1.
     const size_t         last_chunk_offset = last_chunk_size - 1;
@@ -1338,15 +1488,7 @@ std::vector<int32_t> LLMModel::generate(const std::vector<int32_t>& prompt_token
             runShard(s, /*phase=*/1, active_cl_idx_, ctx);
             // updateKV(s) feeds nothing in shard s+1's execute, so overlap it with the
             // next runShard; the top-of-step wait() orders it before the next read.
-            if (decode_pool_) {
-                decode_pool_->enqueue([this, s, kv_dst_off] {
-                    updateKV(s, /*phase=*/1, kv_dst_off, /*n_tok=*/1);
-                    advanceRecurrentState(s, /*phase=*/1);
-                });
-            } else {
-                updateKV(s, /*phase=*/1, kv_dst_off, /*n_tok=*/1);
-                advanceRecurrentState(s, /*phase=*/1);
-            }
+            enqueueKVUpdate(s, /*phase=*/1, kv_dst_off, /*n_tok=*/1);
             if (s + 1 < shard_count_) {
                 applyConnections({decode_shard_hidden_state_[active_cl_idx_][s]});
             }
@@ -1449,7 +1591,8 @@ std::vector<float> LLMModel::forwardLogits(const std::vector<int32_t>& tokens, b
 }
 
 int32_t LLMModel::sampleNextToken(size_t phase, size_t token_offset) {
-    std::vector<float> logits;
+    // Reused across tokens: a fresh vocab-sized vector costs an allocation and page faults.
+    thread_local std::vector<float> logits;
     readLastLogits(phase, token_offset, logits);
 
     // Sampler path: run the chain and accept() so penalty / DRY advance.
@@ -1629,9 +1772,9 @@ void LLMModel::resetKVCache() {
     // A fresh sequence starts on the short longrope factors again.
     if (longrope_provider_) longrope_provider_->setUseLongFactors(false);
 
-    // Drop sampler state too; penalty / DRY shouldn't leak across resets.
-    sampler_.reset();
-    sampler_cfg_valid_ = false;
+    // Reset (not rebuild) the sampler: penalty / DRY / grammar history and the RNG return
+    // to their initial state, and the warm candidate buffer saves ~3.5 ms of first token.
+    if (sampler_) sampler_->reset();
 
     initKVBuffers();
     initRecurrentBuffers();

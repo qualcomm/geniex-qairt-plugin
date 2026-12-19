@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -231,6 +232,18 @@ class GENIEX_API LLMModel : public Model, public TokenGenerator {
     void copyKV(Graph& src_g, const std::string& src_name, bool src_is_output, Graph& dst_g,
         const std::string& dst_name, size_t src_off, size_t dst_off, size_t n_tok, bool is_key);
     void updateKV(size_t s, size_t phase, size_t dst_off, size_t n_tok);
+    // updateKV over the KV pairs with index % n_parts == part.
+    void updateKVPart(size_t s, size_t phase, size_t dst_off, size_t n_tok, size_t part, size_t n_parts);
+    // Queues shard s's KV write-back and recurrent-state advance on the decode pool as
+    // one job per worker (inline without workers). `pending`, if set, counts the jobs
+    // still running so a caller can wait for this shard alone.
+    void enqueueKVUpdate(
+        size_t s, size_t phase, size_t dst_off, size_t n_tok, std::shared_ptr<std::atomic<size_t>> pending = nullptr);
+    // reshapeKV queued on the decode pool; drainDecodePool() completes it.
+    void reshapeKVAsync(size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid);
+    std::vector<std::function<void()>> restrideJobs(size_t shard, size_t old_kv_len, size_t new_kv_len, size_t n_valid);
+    // fn(i) for i in [0, n) across the decode pool and the caller. Not from a pool job.
+    void parallelFor(size_t n, const std::function<void(size_t)>& fn);
 
     // Token capacity (kv_len) of a KV input tensor, read from its shape.
     size_t kvCapacityOf(Graph& g, const std::string& name, bool is_key) const;
@@ -268,6 +281,8 @@ class GENIEX_API LLMModel : public Model, public TokenGenerator {
     // promotes for prefill capacity while still at decode stride). Both are
     // resolved through kvLen(), not CL - seq_len.
     bool promoteCL(size_t required, size_t capacity_phase, size_t stride_phase);
+    // The CL index promoteCL(required, capacity_phase, ...) would switch to.
+    size_t clForCapacity(size_t required, size_t capacity_phase) const;
 
     // Number of oldest tokens (above n_keep) to discard so `n_fit` more fit within max_cl.
     // Mirrors llama.cpp's context-shift heuristic (~half of n_past - n_keep, or more if

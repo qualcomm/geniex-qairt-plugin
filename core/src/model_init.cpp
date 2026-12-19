@@ -81,53 +81,39 @@ static void qnnLogCallback(const char* fmt, uint32_t level, uint64_t /*timestamp
     }
 }
 
-// Requests multicore execution when the config asks for more than one HTP core.
-// Runs between context creation and the first execute — the only window in which
-// QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES can still be applied to graphs retrieved
-// from a prebuilt context binary. Never fails init: a device/driver without
-// multicore support (QNN logs "Multicore support is unavailable") keeps running
-// on a single core, just no longer silently.
-void Model::applyHtpNumCores(const ModelConfig& model_cfg) {
-    const uint32_t device_cores = api_->getHtpDeviceNumCores();
-    if (device_cores > 0) {
-        GENIEX_LOG_INFO("HTP device reports {} NSP core(s)", device_cores);
-    } else {
-        GENIEX_LOG_INFO("HTP device core count not reported by QNN platform info");
-    }
+// ModelConfig::num_cores, else the size of the htp_backend_ext_config.json
+// `devices[].cores` list (so hand-built configs still get the bundle's count).
+static uint32_t requestedHtpCores(const ModelConfig& model_cfg) {
+    if (model_cfg.num_cores != 0) return model_cfg.num_cores;
+    if (model_cfg.htp_config_path.empty()) return 0;
+    return parseHtpCoreCount(model_cfg.htp_config_path);
+}
 
-    uint32_t requested = model_cfg.num_cores;
-    if (requested == 0 && !model_cfg.htp_config_path.empty()) {
-        // Callers that build ModelConfig by hand (example executables, embedders)
-        // still get the bundle's core count; modelConfigFromDirectory pre-fills
-        // num_cores, making this re-parse a no-op on that path.
-        requested = parseHtpCoreCount(model_cfg.htp_config_path);
-    }
-    if (requested <= 1) {
-        GENIEX_LOG_INFO(
-            "HTP graphs will execute on 1 core (default; set num_cores or add "
-            "htp_backend_ext_config.json `cores` entries to request more)");
-        return;
-    }
-
-    if (device_cores > 0 && requested > device_cores) {
+// Multicore is a device-creation setting: a binary compiled for N cores (num_nsps)
+// loads only on a device created with exactly N, and QnnApi sizes the device from
+// the binaries (falling back to `configured`). Setting
+// QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES on prebuilt graphs does not repartition them.
+void Model::reportHtpCores(uint32_t configured) {
+    const uint32_t binary_cores = api_->binaryHtpCores();
+    const uint32_t wanted       = api_->requestedHtpCores();
+    const uint32_t device_cores = api_->deviceNumCores();
+    GENIEX_LOG_INFO("HTP cores: platform {}, context binaries {}, device {} (0 = not reported)",
+        api_->getHtpDeviceNumCores(),
+        binary_cores,
+        device_cores);
+    if (binary_cores > 0 && configured > 0 && configured != binary_cores) {
         GENIEX_LOG_WARN(
-            "Requested {} HTP cores but the device exposes {}; clamping to {}", requested, device_cores, device_cores);
-        requested = device_cores;
+            "num_cores / htp_backend_ext_config.json asks for {} HTP core(s) but the context binaries "
+            "were compiled for {}; using {}",
+            configured,
+            binary_cores,
+            binary_cores);
     }
-    if (requested <= 1) {
-        GENIEX_LOG_INFO("HTP graphs will execute on 1 core");
-        return;
-    }
-
-    if (api_->setHtpNumCores(requested)) {
-        GENIEX_LOG_INFO("HTP multicore enabled: graphs will execute on {} cores", requested);
-    } else {
-        GENIEX_LOG_WARN(
-            "HTP multicore requested ({} cores) but the backend rejected "
-            "QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES; continuing on a single core. "
-            "Multicore may require context binaries generated with a multicore "
-            "graph config and a SoC/driver exposing more than one NSP core.",
-            requested);
+    if (wanted > 1 && device_cores != wanted) {
+        GENIEX_LOG_WARN("Wanted {} HTP cores but the device has {}; {}-core context binaries will not load",
+            wanted,
+            device_cores,
+            wanted);
     }
 }
 
@@ -156,6 +142,10 @@ bool Model::initialize(const QnnRuntimeConfig& runtime_cfg, const ModelConfig& m
     // Bundle htp_backend_ext_config.json knobs are defaults; anything the caller
     // set on model_cfg wins over them.
     const HtpPerfConfig htp_perf = resolveHtpPerfConfig(model_cfg);
+
+    // Before initializeHtp(), which creates the device.
+    const uint32_t requested_cores = requestedHtpCores(model_cfg);
+    api_->setRequestedHtpCores(requested_cores);
 
     const bool ok = api_->initializeHtp(resolved_cfg.backend_path.value(),
         model_cfg.model_paths,
@@ -191,7 +181,7 @@ bool Model::initialize(const QnnRuntimeConfig& runtime_cfg, const ModelConfig& m
         GENIEX_LOG_WARN("HTP power vote was NOT applied; the NSP runs at the backend default power state");
     }
 
-    applyHtpNumCores(model_cfg);
+    reportHtpCores(requested_cores);
 
     auto quallaPerf = qualla::QnnUtils::qnnToQuallaPerformanceProfile(htp_perf.profile);
     api_->setPerfProfile(quallaPerf);

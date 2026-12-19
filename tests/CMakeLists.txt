@@ -101,6 +101,12 @@ geniex_add_unit_test(utils_test
         ${CMAKE_SOURCE_DIR}/core/src/logging.cpp
 )
 
+geniex_add_unit_test(threadpool_test
+    SOURCES
+        core/threadpool_test.cpp
+        ${CMAKE_SOURCE_DIR}/core/src/threadpool.cpp
+)
+
 # HTP runtime folder precedence. selectHtpDir is pure, so this needs no device.
 # runtime.cpp supplies ensure_fastrpc_alias (a no-op off Linux) and geniex_core_dir.
 geniex_add_unit_test(runtime_test

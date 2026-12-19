@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif  // LINUX_OE_HOST
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -290,30 +291,6 @@ uint32_t QnnApi::getHtpDeviceNumCores() {
     m_qnnInterface.deviceFreePlatformInfo(nullptr, platformInfo);
   }
   return numCores;
-}
-
-bool QnnApi::setHtpNumCores(uint32_t numCores) {
-  QnnHtpGraph_CustomConfig_t customConfig = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
-  customConfig.option                     = QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES;
-  customConfig.numCores                   = numCores;
-
-  QnnGraph_Config_t config = QNN_GRAPH_CONFIG_INIT;
-  config.option            = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
-  config.customConfig      = &customConfig;
-
-  QnnGraph_Config_t* configs[] = {&config};
-
-  bool ok = true;
-  for (uint32_t graphIdx = 0; graphIdx < m_graphsCount; graphIdx++) {
-    if (nullptr == m_graphsInfo || nullptr == m_graphsInfo[graphIdx]) continue;
-    if (!setGraphConfigsBeforeExecute(m_graphsInfo[graphIdx]->graph, configs, 1u)) {
-      QNN_ERROR("Failed to set num_cores=%u on graph %s",
-                numCores,
-                m_graphsInfo[graphIdx]->graphName);
-      ok = false;
-    }
-  }
-  return ok;
 }
 
 bool QnnApi::getQnnInterface(std::string backendPath) {
@@ -809,17 +786,145 @@ bool QnnApi::terminateBackend() {
   return true;
 }
 
-bool QnnApi::createDevice() {
-  QnnDevice_Config_t** deviceConfigs{nullptr};
-  uint32_t configCount{0};
-
-  std::vector<const QnnDevice_Config_t*> deviceConfigPointers(configCount + 1, nullptr);
-  for (size_t idx = 0u; idx < configCount; idx++) {
-    deviceConfigPointers[idx] = deviceConfigs[idx];
+// Builds a QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO config for deviceCreate with the first
+// `numCores` cores of the first HTP device (without it QNN creates a single-core device).
+// False when the platform reports a single core.
+bool QnnApi::selectHtpPlatformInfo(uint32_t numCores) {
+  releasePlatformInfo();
+  if (nullptr == m_qnnInterface.deviceGetPlatformInfo) {
+    QNN_WARN("Multicore requested (%u cores) but deviceGetPlatformInfo is unavailable", numCores);
+    return false;
   }
+  const QnnDevice_PlatformInfo_t* info{nullptr};
+  if (QNN_SUCCESS != m_qnnInterface.deviceGetPlatformInfo(nullptr, &info) || nullptr == info) {
+    QNN_WARN("Multicore requested (%u cores) but QnnDevice_getPlatformInfo failed", numCores);
+    return false;
+  }
+  m_queriedPlatformInfo = info;
+  if (QNN_DEVICE_PLATFORM_INFO_VERSION_1 != info->version || 0 == info->v1.numHwDevices ||
+      nullptr == info->v1.hwDevices ||
+      QNN_DEVICE_HARDWARE_DEVICE_INFO_VERSION_1 != info->v1.hwDevices[0].version ||
+      nullptr == info->v1.hwDevices[0].v1.cores) {
+    QNN_WARN("Multicore requested (%u cores) but the platform info has no usable core list",
+             numCores);
+    releasePlatformInfo();
+    return false;
+  }
+  const uint32_t available = info->v1.hwDevices[0].v1.numCores;
+  if (available < 2) {
+    QNN_WARN("Multicore requested (%u cores) but the HTP device reports %u core(s)",
+             numCores,
+             available);
+    releasePlatformInfo();
+    return false;
+  }
+  const uint32_t used = std::min(numCores, available);
+
+  // `cores` still points into the backend-owned info, kept until freeDevice().
+  m_selectedHwDevice             = info->v1.hwDevices[0];
+  m_selectedHwDevice.v1.numCores = used;
+
+  m_selectedPlatformInfo                 = QNN_DEVICE_PLATFORM_INFO_INIT;
+  m_selectedPlatformInfo.v1.numHwDevices = 1;
+  m_selectedPlatformInfo.v1.hwDevices    = &m_selectedHwDevice;
+
+  m_platformInfoConfig              = QNN_DEVICE_CONFIG_INIT;
+  m_platformInfoConfig.option       = QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO;
+  m_platformInfoConfig.hardwareInfo = &m_selectedPlatformInfo;
+
+  QNN_INFO("Creating HTP device %u with %u of %u core(s)",
+           m_selectedHwDevice.v1.deviceId,
+           used,
+           available);
+  m_deviceNumCores = used;
+  return true;
+}
+
+void QnnApi::releasePlatformInfo() {
+  if (nullptr != m_queriedPlatformInfo && nullptr != m_qnnInterface.deviceFreePlatformInfo) {
+    m_qnnInterface.deviceFreePlatformInfo(nullptr, m_queriedPlatformInfo);
+  }
+  m_queriedPlatformInfo = nullptr;
+  m_selectedHwDevice    = {};
+  m_deviceNumCores      = 1;
+}
+
+// The core count a context binary was compiled for. QnnSystemContext_getBinaryInfo does
+// not expose it (its platformInfo lists one core even for a 4-core binary), but each
+// graph's serialized HTP options near the start of the file do ("...;num_nsps=4;...").
+// 0 when not found.
+static uint32_t readCompiledHtpCores(const std::string& path) {
+  constexpr size_t kScanBytes = 4u << 20;
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return 0;
+  std::string head(kScanBytes, '\0');
+  file.read(head.data(), static_cast<std::streamsize>(head.size()));
+  head.resize(static_cast<size_t>(file.gcount()));
+
+  static constexpr char kKey[] = ";num_nsps=";
+  size_t pos = head.find(kKey);
+  if (std::string::npos == pos) return 0;
+  pos += sizeof(kKey) - 1;
+  uint32_t cores = 0;
+  size_t digits  = 0;
+  while (pos < head.size() && head[pos] >= '0' && head[pos] <= '9' && digits < 4) {
+    cores = cores * 10 + static_cast<uint32_t>(head[pos] - '0');
+    ++pos;
+    ++digits;
+  }
+  return digits > 0 ? cores : 0;
+}
+
+// QNN loads a binary compiled for N cores only on a device with exactly N cores (a 1-core
+// binary fails on a 4-core device too), so the binaries' num_nsps sets the device core
+// count; the configured value is the fallback.
+void QnnApi::resolveHtpCoresFromBinaries(const std::vector<std::string>& binaryPaths) {
+  m_binaryHtpCores = 0;
+  std::string firstPath;
+  for (const auto& path : binaryPaths) {
+    const uint32_t cores = readCompiledHtpCores(path);
+    if (0 == cores) continue;
+    if (0 == m_binaryHtpCores) {
+      m_binaryHtpCores = cores;
+      firstPath        = path;
+    } else if (cores != m_binaryHtpCores) {
+      QNN_WARN("Context binaries disagree on HTP core count: %s has num_nsps=%u, %s has %u",
+               firstPath.c_str(),
+               m_binaryHtpCores,
+               path.c_str(),
+               cores);
+    }
+  }
+  if (0 == m_binaryHtpCores) {
+    QNN_INFO("Context binaries do not record num_nsps; using the configured %u HTP core(s)",
+             m_requestedHtpCores);
+    return;
+  }
+  QNN_INFO("Context binaries compiled for %u HTP core(s) (configured: %u)",
+           m_binaryHtpCores,
+           m_requestedHtpCores);
+  m_requestedHtpCores = m_binaryHtpCores;
+}
+
+bool QnnApi::createDevice() {
+  std::vector<const QnnDevice_Config_t*> deviceConfigPointers;
+  if (m_requestedHtpCores > 1 && selectHtpPlatformInfo(m_requestedHtpCores)) {
+    deviceConfigPointers.push_back(&m_platformInfoConfig);
+  }
+  deviceConfigPointers.push_back(nullptr);
+
   if (nullptr != m_qnnInterface.deviceCreate) {
     auto qnnStatus =
         m_qnnInterface.deviceCreate(m_logHandle, deviceConfigPointers.data(), &m_deviceHandle);
+    if (QNN_SUCCESS != qnnStatus && m_deviceNumCores > 1) {
+      // A multicore bundle then fails at context load with QNN's own error.
+      QNN_WARN("deviceCreate with %u cores failed (%lu); retrying with the default device",
+               m_deviceNumCores,
+               (unsigned long)qnnStatus);
+      releasePlatformInfo();
+      const QnnDevice_Config_t* noConfigs[] = {nullptr};
+      qnnStatus = m_qnnInterface.deviceCreate(m_logHandle, noConfigs, &m_deviceHandle);
+    }
     if (QNN_SUCCESS != qnnStatus) {
       if (QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE == qnnStatus) {
         QNN_WARN("Device feature unsupported");
@@ -840,10 +945,12 @@ bool QnnApi::freeDevice() {
         QNN_WARN("Device feature unsupported");
       } else {
         QNN_ERROR("Failed to free device: %lu", (unsigned long)qnnStatus);
+        releasePlatformInfo();
         return false;
       }
     }
   }
+  releasePlatformInfo();
   return true;
 }
 
@@ -1999,24 +2106,37 @@ bool QnnApi::initializePerformance() {
 
   QnnHtpDevice_Infrastructure_t* htpInfra =
       static_cast<QnnHtpDevice_Infrastructure_t*>(deviceInfra);
-  m_perfInfra       = &(htpInfra->perfInfra);
-  uint32_t deviceId = 0;
-  uint32_t coreId   = 0;
-  if (QNN_SUCCESS != m_perfInfra->createPowerConfigId(deviceId, coreId, &m_powerConfigId)) {
-    QNN_ERROR("Failure in createPowerConfigId()");
-    return false;
-  }
+  m_perfInfra = &(htpInfra->perfInfra);
 
+  // One power-config context per device core, so every core gets the DCVS vote.
+  const bool multicore = m_deviceNumCores > 1 && nullptr != m_selectedHwDevice.v1.cores;
+  const uint32_t deviceId = multicore ? m_selectedHwDevice.v1.deviceId : 0;
+  m_powerConfigIds.clear();
+  for (uint32_t i = 0; i < m_deviceNumCores; ++i) {
+    const uint32_t coreId = multicore ? m_selectedHwDevice.v1.cores[i].v1.coreId : 0;
+    uint32_t       id     = 0;
+    if (QNN_SUCCESS != m_perfInfra->createPowerConfigId(deviceId, coreId, &id)) {
+      QNN_ERROR("Failure in createPowerConfigId() for device %u core %u", deviceId, coreId);
+      if (m_powerConfigIds.empty()) return false;
+      break;
+    }
+    m_powerConfigIds.push_back(id);
+  }
   return true;
 }
 
 bool QnnApi::destroyPerformance() {
-  if (nullptr != m_perfInfra && QNN_SUCCESS != m_perfInfra->destroyPowerConfigId(m_powerConfigId)) {
-    QNN_ERROR("Failure in destroyPowerConfigId()");
-    return false;
+  bool ok = true;
+  if (nullptr != m_perfInfra) {
+    for (const uint32_t id : m_powerConfigIds) {
+      if (QNN_SUCCESS != m_perfInfra->destroyPowerConfigId(id)) {
+        QNN_ERROR("Failure in destroyPowerConfigId(%u)", id);
+        ok = false;
+      }
+    }
   }
-
-  return true;
+  m_powerConfigIds.clear();
+  return ok;
 }
 
 namespace {
@@ -2072,7 +2192,7 @@ DcvsProfile dcvsFor(geniex::PerfProfile profile) {
 // API. This replaces the old path, where the profile was handed to
 // QnnHtpNetRunExtensions via IBackend::setPerfProfile().
 bool QnnApi::applyPerfProfile(geniex::PerfProfile profile) {
-  if (nullptr == m_perfInfra) {
+  if (nullptr == m_perfInfra || m_powerConfigIds.empty()) {
     QNN_WARN("applyPerfProfile() called before initializePerformance(); skipping");
     return false;
   }
@@ -2088,7 +2208,7 @@ bool QnnApi::applyPerfProfile(geniex::PerfProfile profile) {
   dcvsConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
   dcvsConfig.dcvsV3Config.dcvsEnable    = 0;
   dcvsConfig.dcvsV3Config.setDcvsEnable = 1;
-  dcvsConfig.dcvsV3Config.contextId     = m_powerConfigId;
+  dcvsConfig.dcvsV3Config.contextId     = m_powerConfigIds.front();
   dcvsConfig.dcvsV3Config.powerMode     = dcvs.powerMode;
 
   dcvsConfig.dcvsV3Config.setSleepDisable = 0;
@@ -2149,14 +2269,19 @@ bool QnnApi::applyPerfProfile(geniex::PerfProfile profile) {
   for (const auto& e : extras) powerConfigs.push_back(&e);
   powerConfigs.push_back(NULL);
 
-  if (QNN_SUCCESS != m_perfInfra->setPowerConfig(m_powerConfigId, powerConfigs.data())) {
-    QNN_ERROR("Failure in setPowerConfig() from applyPerfProfile");
-    return false;
+  for (const uint32_t id : m_powerConfigIds) {
+    dcvsConfig.dcvsV3Config.contextId = id;
+    if (QNN_SUCCESS != m_perfInfra->setPowerConfig(id, powerConfigs.data())) {
+      QNN_ERROR("Failure in setPowerConfig(%u) from applyPerfProfile", id);
+      return false;
+    }
   }
 
   m_perfVoteApplied = true;
   QNN_INFO(
-      "HTP power vote applied: powerMode=%d corner=%u sleepLatency=%uus (+%zu duration knobs)",
+      "HTP power vote applied on %zu core(s): powerMode=%d corner=%u sleepLatency=%uus (+%zu "
+      "duration knobs)",
+      m_powerConfigIds.size(),
       static_cast<int>(dcvs.powerMode),
       static_cast<unsigned>(dcvs.corner),
       dcvs.sleepLatency,
@@ -2235,6 +2360,9 @@ bool QnnApi::initializeHtp(std::string backendPath,
   if (false == initializeBackend()) {
     QNN_ERROR("Qnn initializeBackend FAILED!");
     return false;
+  }
+  if (loadFromCachedBinary) {
+    resolveHtpCoresFromBinaries(modelPathOrCachedBinaryPathVec);
   }
   if (false == createDevice()) {
     QNN_ERROR("Device Creation failure");

@@ -75,6 +75,9 @@ class TestableLLMModel : public geniex::LLMModel {
     using geniex::LLMModel::buildRecurrentInputNameSet;
     using geniex::LLMModel::has_recurrent_;
     using geniex::LLMModel::initRecurrentBuffers;
+
+    // Exposed so tests can check the sampler survives resetKVCache().
+    using geniex::LLMModel::sampler_;
 };
 
 // Same fixture-injection harness for the speculative subclass, exposing the

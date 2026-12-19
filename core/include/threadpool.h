@@ -32,8 +32,13 @@ class ThreadPool {
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     // `cpu_mask` pins workers to CPUs whose bit is set (0 = no pin). `poll` busy-spins
-    // idle workers instead of blocking (lower latency, more heat). No-op if started.
+    // idle workers instead of blocking (lower latency, more heat), but only inside a
+    // beginPoll/endPoll window. No-op if started.
     void start(unsigned n_threads, uint64_t cpu_mask = 0, bool poll = false);
+
+    // Nestable busy-poll window; no effect on a pool started without `poll`.
+    void beginPoll();
+    void endPoll();
 
     // Join all workers; idempotent. Does not drain — call wait() first if needed.
     // Also stops the clock keeper.
@@ -73,6 +78,24 @@ class ThreadPool {
     // Clock-keeper spinner threads (separate from the job workers above).
     std::vector<std::thread> spinners_;
     std::atomic<bool>        spinners_stop_{false};
+
+    unsigned poll_depth_ = 0;  // open beginPoll() windows; guarded by mutex_
+};
+
+// RAII poll window over an optional pool (null = no-op).
+class ScopedPoll {
+   public:
+    explicit ScopedPoll(ThreadPool* pool) : pool_(pool) {
+        if (pool_) pool_->beginPoll();
+    }
+    ~ScopedPoll() {
+        if (pool_) pool_->endPoll();
+    }
+    ScopedPoll(const ScopedPoll&)            = delete;
+    ScopedPoll& operator=(const ScopedPoll&) = delete;
+
+   private:
+    ThreadPool* pool_;
 };
 
 }  // namespace geniex
