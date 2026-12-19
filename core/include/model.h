@@ -48,10 +48,9 @@ class GENIEX_API Model {
     // directly at the source output buffer (zero-copy inter-shard data flow).
     void applyConnections(const std::vector<Connection>& connections);
 
-    // Logs the device-reported NSP core count and, when model_cfg.num_cores > 1,
-    // requests multicore graph execution (clamped to the device core count).
-    // Called by initialize() after backend bring-up, before the first execute.
-    void applyHtpNumCores(const ModelConfig& model_cfg);
+    // Logs the HTP core counts after backend bring-up; warns when `configured`
+    // (num_cores / the JSON `cores` list) disagrees with the binaries' num_nsps.
+    void reportHtpCores(uint32_t configured);
 
     // Declaration order matters: graphs_ holds non-owning pointers into api_
     // and io_tensor_, so graphs_ must be destroyed first (it is listed last).
