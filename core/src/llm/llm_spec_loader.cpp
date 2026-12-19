@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <regex>
@@ -592,6 +593,29 @@ std::filesystem::path bundleDirOf(const ModelConfig& model_cfg) {
     return bin_dir;
 }
 
+// Maps Genie's thread pool settings (`engine.n-threads`, `QnnHtp.cpu-mask`,
+// `QnnHtp.poll`) onto the decode pool. GENIEX_DECODE_* env vars still override.
+static void applyGenieThreadConfig(const json& engine, ModelConfig& cfg) {
+    if (engine.contains("n-threads") && engine.at("n-threads").is_number_unsigned()) {
+        cfg.n_decode_workers = engine.at("n-threads").get<unsigned>();
+    }
+    if (!engine.contains("backend") || !engine.at("backend").is_object()) return;
+    const auto& backend = engine.at("backend");
+    if (!backend.contains("QnnHtp") || !backend.at("QnnHtp").is_object()) return;
+    const auto& htp = backend.at("QnnHtp");
+    if (htp.contains("poll") && htp.at("poll").is_boolean()) {
+        cfg.decode_poll = htp.at("poll").get<bool>();
+    }
+    if (htp.contains("cpu-mask")) {
+        const auto& mask = htp.at("cpu-mask");
+        if (mask.is_string()) {
+            cfg.decode_cpu_mask = std::strtoull(mask.get<std::string>().c_str(), nullptr, 0);
+        } else if (mask.is_number_unsigned()) {
+            cfg.decode_cpu_mask = mask.get<uint64_t>();
+        }
+    }
+}
+
 ModelConfig modelConfigFromDirectory(const std::filesystem::path& bundle_dir) {
     ModelConfig cfg;
 
@@ -635,6 +659,8 @@ ModelConfig modelConfigFromDirectory(const std::filesystem::path& bundle_dir) {
                         cfg.model_paths.push_back((bundle_dir / b.get<std::string>()).string());
                     }
                 }
+
+                applyGenieThreadConfig(*engine, cfg);
 
                 // The HTP extensions file is named by the config; the fixed
                 // htp_backend_ext_config.json probed above is only the default.

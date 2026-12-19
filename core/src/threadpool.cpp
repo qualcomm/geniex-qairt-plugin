@@ -42,6 +42,19 @@ void ThreadPool::stop() {
     terminate_   = false;
 }
 
+void ThreadPool::beginPoll() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++poll_depth_;
+    }
+    job_cv_.notify_all();  // wake parked workers so they start spinning
+}
+
+void ThreadPool::endPoll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (poll_depth_ > 0) --poll_depth_;
+}
+
 void ThreadPool::enqueue(std::function<void()> job) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -77,8 +90,12 @@ void ThreadPool::loop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (poll_) {
-                // Busy-spin: re-check under lock without blocking on the cv.
+                // Busy-spin inside a poll window; park on the cv outside one.
                 while (!terminate_ && jobs_.empty()) {
+                    if (poll_depth_ == 0) {
+                        job_cv_.wait(lock, [this] { return terminate_ || !jobs_.empty() || poll_depth_ > 0; });
+                        continue;
+                    }
                     lock.unlock();
                     std::this_thread::yield();
                     lock.lock();

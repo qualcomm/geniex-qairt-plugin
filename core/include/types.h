@@ -79,7 +79,8 @@ struct ModelConfig {
     uint32_t adaptive_polling_time_us = 0;
 
     // Decode KV-overlap workers. 0 = serial decode; cpu_mask pins workers (0 = no pin);
-    // poll busy-spins for jobs.
+    // poll busy-spins for jobs during generate(). modelConfigFromDirectory reads them
+    // from genie_config.json (engine.n-threads, QnnHtp.cpu-mask, QnnHtp.poll).
     unsigned n_decode_workers = 1;
     uint64_t decode_cpu_mask  = 0;
     bool     decode_poll      = false;

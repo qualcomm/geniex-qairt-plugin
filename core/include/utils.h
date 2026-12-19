@@ -110,6 +110,14 @@ void floatToTfN(
 template <typename T>
 void tfNToFloat(float* out, const T* in, int32_t offset, float scale, size_t n) {
     static_assert(std::is_unsigned<T>::value, "tfNToFloat: unsigned types only");
+    // Bit-identical float fast path: for 8/16-bit codes and |offset| < 2^23, in + offset
+    // is exact in float and its product with scale is exact in double, so both paths
+    // round the same value once.
+    constexpr int32_t kExactOffset = int32_t{1} << 23;
+    if (sizeof(T) <= 2 && offset > -kExactOffset && offset < kExactOffset) {
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(static_cast<int32_t>(in[i]) + offset) * scale;
+        return;
+    }
     for (size_t i = 0; i < n; ++i)
         out[i] = static_cast<float>((static_cast<double>(in[i]) + static_cast<double>(offset)) * scale);
 }

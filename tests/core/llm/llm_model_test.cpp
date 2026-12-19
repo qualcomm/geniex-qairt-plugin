@@ -2669,4 +2669,63 @@ TEST(LLMModelLongRope, ReplayRefusesAnInconsistentHistory) {
     EXPECT_THROW(m.model.reprefillAll(/*at_decode_stride=*/false), std::runtime_error);
 }
 
+// A decode pool splits each KV write-back across its workers, overlaps prefill
+// write-back with the next execute, and runs the CL-promotion and prefill->decode
+// restrides on the pool. The cache must end up exactly as with no pool.
+TEST(LLMModelMultiTurn, PooledKVWriteBackMatchesInline) {
+    using geniex::testing::MultiCLFixture;
+    const auto run = [](const char* workers) {
+        _putenv_s("GENIEX_DECODE_WORKERS", workers);
+        _putenv_s("GENIEX_DECODE_POLL", "1");
+        _putenv_s("GENIEX_CLOCK_KEEPER_THREADS", "0");
+        KVFromEmbedsScope kv_from_embeds;
+        MultiCLFixture    fx;
+        TestableLLMModel  model{MultiCLFixture::makeSpec()};
+        EXPECT_TRUE(model.initFromFixture(fx));
+        loadIdentityEmbeddingTable(model, MultiCLFixture::kVocab, MultiCLFixture::kHidden);
+        geniex::testing::stubSetVocabSize(MultiCLFixture::kVocab);
+        geniex::testing::stubSetNextToken(7);
+
+        // 6 tokens prefill as [4, 2]; the second chunk promotes CL 8 -> 16.
+        model.generate({1, 2, 3, 4, 5, 6}, greedyConfig(/*max_tokens=*/3));
+        EXPECT_EQ(model.active_cl_idx_, 1u);
+        const auto rows = kvRowTokens(model, model.nPast());
+
+        geniex::testing::stubSetNextToken(-1);
+        _putenv_s("GENIEX_DECODE_WORKERS", "");
+        _putenv_s("GENIEX_DECODE_POLL", "");
+        _putenv_s("GENIEX_CLOCK_KEEPER_THREADS", "");
+        return rows;
+    };
+
+    const auto serial = run("0");
+    const auto pooled = run("3");
+    EXPECT_EQ(serial.keys, (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 7, 7}));
+    EXPECT_EQ(pooled.keys, serial.keys);
+    EXPECT_EQ(pooled.values, serial.values);
+}
+
+// resetKVCache() resets the sampler in place instead of dropping it, so the next
+// generate() with the same config reuses it and samples as on the first run.
+TEST(LLMModel, ResetKVCacheKeepsSampler) {
+    ModelFixture mf;
+    geniex::testing::stubSetVocabSize(LLMFixture::kVocab);
+    geniex::testing::stubSetNextToken(2);
+
+    geniex::GenerationConfig cfg;
+    cfg.enable_sampling = true;
+    cfg.seed            = 7;
+    cfg.max_tokens      = 3;
+    const auto  first   = mf.model.generate({1}, cfg);
+    const auto* sampler = mf.model.sampler_.get();
+    ASSERT_NE(sampler, nullptr);
+
+    mf.model.resetKVCache();
+    EXPECT_EQ(mf.model.sampler_.get(), sampler);
+    EXPECT_EQ(mf.model.generate({1}, cfg), first);
+    EXPECT_EQ(mf.model.sampler_.get(), sampler);
+
+    geniex::testing::stubSetNextToken(-1);
+}
+
 }  // namespace

@@ -412,6 +412,41 @@ TEST_F(SpecLoaderBundleTest, ModelConfigReadsHtpExtensionsNamedByConfig) {
     EXPECT_EQ(cfg.num_cores, 2u);
 }
 
+// Genie's thread pool settings map onto the decode pool.
+TEST_F(SpecLoaderBundleTest, ModelConfigReadsGenieThreadSettings) {
+    write("tokenizer.json", "{}");
+    write("m.bin", "stub");
+    write("genie_config.json", R"({
+      "dialog": { "engine": {
+        "n-threads": 3,
+        "backend": { "QnnHtp": { "cpu-mask": "0xe0", "poll": true } },
+        "model": { "binary": { "ctx-bins": ["m.bin"] } } } }
+    })");
+
+    ModelConfig cfg = modelConfigFromDirectory(dir_);
+    EXPECT_EQ(cfg.n_decode_workers, 3u);
+    EXPECT_EQ(cfg.decode_cpu_mask, 0xe0u);
+    EXPECT_TRUE(cfg.decode_poll);
+}
+
+// A numeric cpu-mask is accepted; absent or mistyped keys keep the defaults.
+TEST_F(SpecLoaderBundleTest, ModelConfigGenieThreadSettingsKeepDefaults) {
+    write("tokenizer.json", "{}");
+    write("m.bin", "stub");
+    write("genie_config.json", R"({
+      "dialog": { "engine": {
+        "n-threads": "three",
+        "backend": { "QnnHtp": { "cpu-mask": 12, "poll": "yes" } },
+        "model": { "binary": { "ctx-bins": ["m.bin"] } } } }
+    })");
+
+    const ModelConfig defaults;
+    ModelConfig       cfg = modelConfigFromDirectory(dir_);
+    EXPECT_EQ(cfg.n_decode_workers, defaults.n_decode_workers);
+    EXPECT_EQ(cfg.decode_cpu_mask, 12u);
+    EXPECT_EQ(cfg.decode_poll, defaults.decode_poll);
+}
+
 // The glob fallback (no genie_config.json) must still work.
 TEST_F(SpecLoaderBundleTest, ModelConfigGlobsBinsWithoutGenieConfig) {
     write("tokenizer.json", "{}");

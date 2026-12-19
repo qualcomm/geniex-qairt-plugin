@@ -293,6 +293,23 @@ TEST(TfNToFloat, AppliesScaleOffset) {
     EXPECT_EQ(out, (std::vector<float>{-2.5f, 2.5f, 7.5f}));
 }
 
+// The float fast path (8/16-bit codes, |offset| < 2^23) must match the double
+// formula bit for bit; larger offsets take the double path.
+TEST(TfNToFloat, FastPathIsBitIdenticalToDouble) {
+    std::vector<uint16_t> q(65536);
+    for (size_t i = 0; i < q.size(); ++i) q[i] = static_cast<uint16_t>(i);
+    for (const int32_t offset : {0, -32768, -65535, 12345, -(int32_t{1} << 23) + 1, -(int32_t{1} << 23)}) {
+        for (const float scale : {1.0f, 0.000123456f, 3.14159f, 1e-30f}) {
+            std::vector<float> out(q.size());
+            geniex::tfNToFloat(out.data(), q.data(), offset, scale, q.size());
+            for (size_t i = 0; i < q.size(); ++i) {
+                const float ref = static_cast<float>((static_cast<double>(q[i]) + offset) * scale);
+                ASSERT_EQ(out[i], ref) << "q=" << q[i] << " offset=" << offset << " scale=" << scale;
+            }
+        }
+    }
+}
+
 // ─── Element-wise casts ────────────────────────────────────────────────
 
 TEST(CastToFloat, FromIntegerTypes) {
