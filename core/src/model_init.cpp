@@ -146,6 +146,7 @@ bool Model::initialize(const QnnRuntimeConfig& runtime_cfg, const ModelConfig& m
     // Before initializeHtp(), which creates the device.
     const uint32_t requested_cores = requestedHtpCores(model_cfg);
     api_->setRequestedHtpCores(requested_cores);
+    api_->setMaxContextLength(model_cfg.max_context_length);
 
     const bool ok = api_->initializeHtp(resolved_cfg.backend_path.value(),
         model_cfg.model_paths,
