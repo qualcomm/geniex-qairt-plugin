@@ -68,6 +68,10 @@ struct ModelConfig {
     // Context-binary loading: map the .bin shards instead of reading them into heap buffers, and
     // set the HTP file-read memory budget (MiB, 0 = off). Use false / 0 for the previous behaviour.
     bool     mmap_context_bins   = true;
+    // Largest context length the caller will use. 0 loads every context-length variant in the
+    // bundle; otherwise only graphs up to the smallest variant >= this are loaded, which keeps
+    // bundles with many variants per part inside one HTP process domain.
+    size_t   max_context_length  = 0;
     uint64_t file_read_budget_mb = 40;
 
     // Load-time HTP power knobs from htp_backend_ext_config.json

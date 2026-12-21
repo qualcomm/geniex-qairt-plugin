@@ -165,6 +165,7 @@ class QnnApi {
   // One power-config context per device core; the DCVS vote is applied to each.
   std::vector<uint32_t> m_powerConfigIds;
 
+  size_t m_maxContextLength{0};
   uint32_t m_requestedHtpCores{0};  // cores to create the device with; <= 1 = default
   uint32_t m_binaryHtpCores{0};     // num_nsps from the context binaries; 0 = not found
   uint32_t m_deviceNumCores{1};     // cores the device was created with
@@ -428,6 +429,9 @@ class QnnApi {
   // HTP cores to create the device with when the context binaries do not record
   // num_nsps. Call before initializeHtp(); <= 1 keeps the single-core default.
   void setRequestedHtpCores(uint32_t numCores) { m_requestedHtpCores = numCores; }
+  // Largest context length the caller will use; 0 loads every context-length variant. When set,
+  // createFromBinaryHtp() loads only graphs up to the smallest variant that covers it.
+  void setMaxContextLength(size_t length) { m_maxContextLength = length; }
 
   // Valid after initializeHtp(): the core count the device was sized for (the
   // binaries' num_nsps when recorded), that num_nsps (0 = not recorded), and the

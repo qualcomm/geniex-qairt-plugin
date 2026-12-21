@@ -101,6 +101,12 @@ geniex_add_unit_test(utils_test
         ${CMAKE_SOURCE_DIR}/core/src/logging.cpp
 )
 
+geniex_add_unit_test(graph_selection_test
+    SOURCES
+        qnn-api/graph_selection_test.cpp
+)
+target_include_directories(graph_selection_test PRIVATE ${CMAKE_SOURCE_DIR}/qnn-api/src)
+
 geniex_add_unit_test(threadpool_test
     SOURCES
         core/threadpool_test.cpp

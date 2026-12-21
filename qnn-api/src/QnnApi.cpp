@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #endif  // _WIN32
 
+#include "GraphSelection.hpp"
 #include "MmappedFile.hpp"
 #include "QnnApi.hpp"
 #include "QnnHtpGraph.h"
@@ -1510,6 +1511,31 @@ bool QnnApi::registerTensorsWithBackend(uint32_t& graphIdx) {
 
   return true;
 }
+namespace {
+// Keeps only the graphs a context of maxLength needs (see GraphSelection.hpp), freeing the
+// rest. Returns false, keeping everything, when every graph is needed.
+bool keepGraphsUpTo(qnn_wrapper_api::GraphInfo_t** graphs, uint32_t& count, size_t maxLength,
+                    std::vector<std::string>& kept) {
+  std::vector<std::string> names;
+  names.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) names.emplace_back(graphs[i]->graphName);
+  const std::vector<bool> keep = qnn_graph_selection::graphsToKeep(names, maxLength);
+  if (keep.empty()) return false;
+  uint32_t out = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (keep[i]) {
+      kept.push_back(names[i]);
+      graphs[out++] = graphs[i];
+    } else {
+      freeGraphInfo(graphs[i]);
+    }
+  }
+  for (uint32_t i = out; i < count; ++i) graphs[i] = nullptr;
+  count = out;
+  return true;
+}
+}  // namespace
+
 bool QnnApi::createFromBinaryHtp(std::vector<std::string> cachedBinariesPathVec,
                                  int64_t spill_fill_buffer_size,
                                  uint64_t mmap_budget,
@@ -1543,6 +1569,8 @@ bool QnnApi::createFromBinaryHtp(std::vector<std::string> cachedBinariesPathVec,
   std::vector<uint64_t> allBuffSizes(cachedBinariesPathVec.size());
   // Stores graphs per Contexts
   std::vector<uint32_t> graphsPerContext(cachedBinariesPathVec.size());
+  // Graphs to load per context when only some context-length variants are wanted; empty = all.
+  std::vector<std::vector<std::string>> selectedGraphs(cachedBinariesPathVec.size());
 
   for (size_t contextIdx = 0; contextIdx < cachedBinariesPathVec.size(); contextIdx++) {
     auto _start = std::chrono::steady_clock::now();  // context Loading start
@@ -1586,6 +1614,14 @@ bool QnnApi::createFromBinaryHtp(std::vector<std::string> cachedBinariesPathVec,
       if (contextIdx > 0) freeGraphsInfo(&m_graphsInfo, m_graphsCount);
       releasePartialContexts();
       return false;
+    }
+
+    if (m_maxContextLength > 0 &&
+        keepGraphsUpTo(graphsInfo, graphsCount, m_maxContextLength, selectedGraphs[contextIdx])) {
+      QNN_INFO("Context %zu: loading %zu graph(s) for context length %zu",
+               contextIdx, selectedGraphs[contextIdx].size(), m_maxContextLength);
+    } else {
+      selectedGraphs[contextIdx].clear();
     }
 
     if (graphCountPerContext == -1) {
@@ -1688,6 +1724,9 @@ bool QnnApi::createFromBinaryHtp(std::vector<std::string> cachedBinariesPathVec,
     Qnn_ContextHandle_t contextHandle{nullptr};
 
     ContextConfigList configList(baseConfigList);
+    if (!selectedGraphs[contextIdx].empty()) {
+      configList.add(std::make_shared<ContextEnableGraphsConfig>(selectedGraphs[contextIdx]));
+    }
     if (spill_fill_buffer_size > 0) {
       QnnHtpContext_CustomConfig_t customConfigSF;
       customConfigSF.option = QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS;
